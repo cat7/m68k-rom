@@ -501,7 +501,13 @@ static void macii_machine_init(MachineState *machine)
     qdev_connect_gpio_out(DEVICE(&m->escc_orgate), 0,
                           qemu_allocate_irq(macii_set_irq, m, MACII_IRQ_SCC));
 
-    /* Apple Sound Chip, interrupting on VIA2 CB1 */
+    /*
+     * Apple Sound Chip, interrupting on VIA2 CB1. Its /IRQ line is active
+     * low and the ROM leaves CB1 on the falling edge (PCR 0), so the line
+     * is inverted: without that the interrupt only came when the status
+     * read released the line, and the Sound Manager's FIFO refills waited
+     * for its two-second timeout.
+     */
     object_initialize_child(OBJECT(machine), "asc", &m->asc, TYPE_ASC);
     qdev_prop_set_uint8(DEVICE(&m->asc), "asctype", ASC_TYPE_ASC);
     if (machine->audiodev) {
@@ -511,8 +517,9 @@ static void macii_machine_init(MachineState *machine)
     sysbus_realize(sysbus, &error_fatal);
     memory_region_add_subregion(&m->io, ASC_OFFSET,
                                 sysbus_mmio_get_region(sysbus, 0));
-    sysbus_connect_irq(sysbus, 0, qdev_get_gpio_in(DEVICE(&m->via2),
-                                                   VIA2_IRQ_ASC_BIT));
+    sysbus_connect_irq(sysbus, 0,
+                       qemu_irq_invert(qdev_get_gpio_in(DEVICE(&m->via2),
+                                                        VIA2_IRQ_ASC_BIT)));
 
     /*
      * SCSI: NCR 5380 registers every 16 bytes, A9 selecting pseudo-DMA
