@@ -4993,27 +4993,32 @@ static void gen_op_fmove_fcr(CPUM68KState *env, DisasContext *s,
      * 0b010 Floating-Point Status Register
      * 0b001 Floating-Point Instruction Address Register
      *
+     * In memory FPCR always comes first (lowest address), then FPSR, then
+     * FPIAR, whatever the addressing mode: -(An) stores FPIAR first, at
+     * the top. (Mac OS saves FPCR/FPSR with -(sp) and restores them with
+     * (sp)+; any other order puts FPSR's exception bits into FPCR's
+     * enables, and SANE then halts with error 16.)
      */
 
     if (is_write && mode == 4) {
-        for (i = 2; i >= 0; i--, mask >>= 1) {
-            if (mask & 1) {
+        for (i = 0; i < 3; i++) {
+            if (mask & (1 << i)) {
                 gen_qemu_store_fcr(s, addr, 1 << i);
-                if (mask != 1) {
+                if (mask >> (i + 1)) {
                     tcg_gen_subi_i32(addr, addr, opsize_bytes(OS_LONG));
                 }
             }
-       }
-       tcg_gen_mov_i32(AREG(insn, 0), addr);
+        }
+        tcg_gen_mov_i32(AREG(insn, 0), addr);
     } else {
-        for (i = 0; i < 3; i++, mask >>= 1) {
-            if (mask & 1) {
+        for (i = 2; i >= 0; i--) {
+            if (mask & (1 << i)) {
                 if (is_write) {
                     gen_qemu_store_fcr(s, addr, 1 << i);
                 } else {
                     gen_qemu_load_fcr(s, addr, 1 << i);
                 }
-                if (mask != 1 || mode == 3) {
+                if ((mask & ((1 << i) - 1)) || mode == 3) {
                     tcg_gen_addi_i32(addr, addr, opsize_bytes(OS_LONG));
                 }
             }
