@@ -10,6 +10,7 @@
 
 #include "hw/core/sysbus.h"
 #include "ui/console.h"
+#include "chardev/char-fe.h"
 #include "qom/object.h"
 
 #define TYPE_MAC_CIVIC "mac-civic"
@@ -59,6 +60,8 @@ struct MacCivicState {
     char *video_in_name;
     int video_in;
     struct HostCam *cam;
+    CharFrontend video_chr;     /* video-in=chardev:<id> */
+    struct Y4MStream *y4m;
     struct SAA7191State *decoder;
     struct SAA7186State *scaler;
     QEMUTimer *video_timer;

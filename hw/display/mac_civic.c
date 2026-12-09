@@ -25,8 +25,10 @@
  * twice) while Sebastian's control bit 7 is set; at 8 bits per pixel and
  * fewer only where the screen has a colour whose CLUT entry has its 4th
  * byte set (the key colour). The picture comes from the host: the
- * "video-in" property picks a camera ("camera", "camera:<name>") or colour
- * bars ("bars"); without one the decoder finds no signal.
+ * "video-in" property picks a camera ("camera", "camera:<name>"), colour
+ * bars ("bars") or a YUV4MPEG2 stream from a character device
+ * ("chardev:<id>", e.g. ffmpeg -f yuv4mpegpipe into a socket); without
+ * one, or while the stream sends nothing, the decoder finds no signal.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -43,6 +45,8 @@
 #include "ui/pixel_ops.h"
 #include "hw/display/mac_civic.h"
 #include "hw/display/saa71xx.h"
+#include "hw/display/y4m.h"
+#include "chardev/char.h"
 #include "hostcam.h"
 #include "trace.h"
 
@@ -415,6 +419,7 @@ enum {
     VIDEO_IN_NONE,
     VIDEO_IN_BARS,
     VIDEO_IN_CAMERA,
+    VIDEO_IN_STREAM,
 };
 
 /* 75% colour bars, with a white block going across */
@@ -469,6 +474,10 @@ static void civic_capture(MacCivicState *s)
     src = s->video_src;
     if (s->video_in == VIDEO_IN_BARS) {
         civic_bars(s, src, w, h);
+    } else if (s->video_in == VIDEO_IN_STREAM) {
+        if (!y4m_grab(s->y4m, src, w, h)) {
+            memset(src, 0, w * h * 4);
+        }
     } else if (!s->cam || !hostcam_grab(s->cam, src, w, h)) {
         memset(src, 0, w * h * 4);
     }
@@ -523,6 +532,9 @@ static void civic_video_tick(void *opaque)
 {
     MacCivicState *s = opaque;
 
+    if (s->video_in == VIDEO_IN_STREAM) {
+        s->decoder->signal = y4m_signal(s->y4m);
+    }
     if (s->video_in != VIDEO_IN_NONE && saa7186_running(s->scaler) &&
         !civic_reg(s, R_VDC_CLK, 1)) {
         civic_capture(s);
@@ -753,6 +765,28 @@ static void civic_reset(DeviceState *dev)
     timer_mod(s->video_timer, s->frame_start_ns + civic_video_frame_ns(s));
 }
 
+/* a YUV4MPEG2 stream from a character device */
+static int civic_stream_can_read(void *opaque)
+{
+    return 65536;
+}
+
+static void civic_stream_read(void *opaque, const uint8_t *buf, int size)
+{
+    MacCivicState *s = opaque;
+
+    y4m_feed(s->y4m, buf, size);
+}
+
+static void civic_stream_event(void *opaque, QEMUChrEvent event)
+{
+    MacCivicState *s = opaque;
+
+    if (event == CHR_EVENT_OPENED || event == CHR_EVENT_CLOSED) {
+        y4m_reset(s->y4m);
+    }
+}
+
 static void civic_realize(DeviceState *dev, Error **errp)
 {
     MacCivicState *s = MAC_CIVIC(dev);
@@ -784,12 +818,29 @@ static void civic_realize(DeviceState *dev, Error **errp)
             /* the Mac sees a camera that shows nothing */
             warn_report_err(err);
         }
+    } else if (g_str_has_prefix(s->video_in_name, "chardev:")) {
+        Chardev *chr = qemu_chr_find(s->video_in_name + 8);
+
+        if (!chr) {
+            error_setg(errp, "mac-civic: no chardev '%s'",
+                       s->video_in_name + 8);
+            return;
+        }
+        if (!qemu_chr_fe_init(&s->video_chr, chr, errp)) {
+            return;
+        }
+        s->video_in = VIDEO_IN_STREAM;
+        s->y4m = y4m_new();
+        qemu_chr_fe_set_handlers(&s->video_chr, civic_stream_can_read,
+                                 civic_stream_read, civic_stream_event,
+                                 NULL, s, NULL, true);
     } else {
-        error_setg(errp, "mac-civic: video-in must be none, bars, camera or "
-                   "camera:<name>");
+        error_setg(errp, "mac-civic: video-in must be none, bars, camera, "
+                   "camera:<name> or chardev:<id>");
         return;
     }
-    s->decoder->signal = s->video_in != VIDEO_IN_NONE;
+    s->decoder->signal = s->video_in != VIDEO_IN_NONE &&
+                         s->video_in != VIDEO_IN_STREAM;
     s->monitor = 0;
     for (i = 0; i < ARRAY_SIZE(civic_monitors); i++) {
         if (civic_monitors[i].width == s->width &&

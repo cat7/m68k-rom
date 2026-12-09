@@ -12,6 +12,7 @@
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 #include "qemu/audio.h"
+#include "chardev/char-fe.h"
 #include "hw/net/mac_mace.h"
 
 #define TYPE_MAC_PSC "mac-psc"
@@ -77,6 +78,9 @@ struct MacPSCState {
     AudioBackend *audio_be;
     SWVoiceOut *voice;
     SWVoiceIn *voice_in;
+    char *audio_in;             /* chardev:<id>: a WAV stream instead */
+    CharFrontend audio_chr;
+    struct WavStream *wav;
 
     /* pseudo-VIA2 */
     uint8_t ifr;

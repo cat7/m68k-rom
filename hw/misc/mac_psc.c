@@ -32,7 +32,9 @@
  *
  * The sound engine plays and records two halves of a buffer of 2 * sndSize
  * stereo 16-bit samples, interrupting at the end of each half (a "frame").
- * Recording takes the host's input (a microphone) while the Mac has it on.
+ * Recording takes the host's input (a microphone) while the Mac has it on,
+ * or, with audio-in=chardev:<id>, a WAV stream from a character device
+ * (e.g. ffmpeg -f wav into a socket), resampled to the Mac's rate.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -47,6 +49,8 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "hw/misc/mac_psc.h"
+#include "hw/audio/wav-stream.h"
+#include "chardev/char.h"
 #include "dsp3210/dsp3210_emu.h"
 #include "system/calib-governor.h"
 #include "migration/vmstate.h"
@@ -775,6 +779,43 @@ static void psc_in_cb(void *opaque, int avail)
     }
 }
 
+/* audio-in=chardev:<id>: a WAV stream in place of the host's input */
+static void psc_stream_frame(void *opaque, int16_t l, int16_t r)
+{
+    MacPSCState *s = opaque;
+
+    if (!(s->snd_com & SNDCOM_INEN)) {
+        return;
+    }
+    s->in_ring[2 * s->in_tail] = l;
+    s->in_ring[2 * s->in_tail + 1] = r;
+    s->in_tail = (s->in_tail + 1) % IN_RING;
+    if (s->in_tail == s->in_head) {
+        s->in_head = (s->in_head + 1) % IN_RING;  /* drop the oldest */
+    }
+}
+
+static int psc_stream_can_read(void *opaque)
+{
+    return 65536;
+}
+
+static void psc_stream_read(void *opaque, const uint8_t *buf, int size)
+{
+    MacPSCState *s = opaque;
+
+    wav_stream_feed(s->wav, buf, size);
+}
+
+static void psc_stream_event(void *opaque, QEMUChrEvent event)
+{
+    MacPSCState *s = opaque;
+
+    if (event == CHR_EVENT_OPENED || event == CHR_EVENT_CLOSED) {
+        wav_stream_reset(s->wav);
+    }
+}
+
 static void psc_open_voice_in(MacPSCState *s)
 {
     struct audsettings as = {
@@ -784,6 +825,10 @@ static void psc_open_voice_in(MacPSCState *s)
         .big_endian = HOST_BIG_ENDIAN,
     };
 
+    if (s->wav) {
+        wav_stream_set_rate(s->wav, psc_snd_rate(s));
+        return;                 /* the stream replaces the host's input */
+    }
     if (!s->audio_be) {
         return;
     }
@@ -1293,10 +1338,30 @@ static void psc_realize(DeviceState *dev, Error **errp)
         s->dsp->hook_ctx = s;
         s->dsp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psc_dsp_run, s);
     }
+    if (s->audio_in && *s->audio_in) {
+        Chardev *chr;
+
+        if (!g_str_has_prefix(s->audio_in, "chardev:")) {
+            error_setg(errp, "mac-psc: audio-in must be chardev:<id>");
+            return;
+        }
+        chr = qemu_chr_find(s->audio_in + 8);
+        if (!chr) {
+            error_setg(errp, "mac-psc: no chardev '%s'", s->audio_in + 8);
+            return;
+        }
+        if (!qemu_chr_fe_init(&s->audio_chr, chr, errp)) {
+            return;
+        }
+        s->wav = wav_stream_new(psc_stream_frame, s);
+        qemu_chr_fe_set_handlers(&s->audio_chr, psc_stream_can_read,
+                                 psc_stream_read, psc_stream_event,
+                                 NULL, s, NULL, true);
+    }
     if (s->audio_be || audio_be_check(&s->audio_be, NULL)) {
         psc_open_voice(s);
-        psc_open_voice_in(s);
     }
+    psc_open_voice_in(s);
 }
 
 static void psc_init(Object *obj)
@@ -1372,6 +1437,7 @@ static const VMStateDescription vmstate_psc = {
 
 static const Property psc_properties[] = {
     DEFINE_AUDIO_PROPERTIES(MacPSCState, audio_be),
+    DEFINE_PROP_STRING("audio-in", MacPSCState, audio_in),
 };
 
 static void psc_class_init(ObjectClass *oc, const void *data)
