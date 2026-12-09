@@ -1489,7 +1489,8 @@ static int via1_cuda_command(MOS6522Q800VIA1State *v1s, const uint8_t *in,
         /*
          * The I2C address byte (bit 0 set to read), then the bytes to
          * write; a read returns one byte. Nothing comes back from an
-         * address nobody answers.
+         * address nobody answers, and a write there is an error: the
+         * TV software takes a write that goes through for a tuner.
          */
         if (in_len < 1) {
             return -1;
@@ -1503,12 +1504,13 @@ static int via1_cuda_command(MOS6522Q800VIA1State *v1s, const uint8_t *in,
             i2c_end_transfer(v1s->iic);
             return 1;
         }
-        if (!i2c_start_send(v1s->iic, in[0] >> 1)) {
-            for (i = 1; i < in_len; i++) {
-                i2c_send(v1s->iic, in[i]);
-            }
-            i2c_end_transfer(v1s->iic);
+        if (i2c_start_send(v1s->iic, in[0] >> 1)) {
+            return -1;
         }
+        for (i = 1; i < in_len; i++) {
+            i2c_send(v1s->iic, in[i]);
+        }
+        i2c_end_transfer(v1s->iic);
         return 0;
     case CUDA_BATTERY_SWAP_SENSE:
         out[0] = 0;
