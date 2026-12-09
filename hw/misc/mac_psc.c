@@ -102,8 +102,9 @@
 
 #define OUT_RING        32768       /* stereo samples */
 #define OUT_PRIME_MS    200         /* buffered before playing, after a gap */
-#define IN_RING         8192
+#define IN_RING         32768
 #define IN_DELAY_MS     50          /* covers the host's bursts */
+#define IN_STREAM_MS    300         /* ffmpeg writes in 32 KB pieces */
 
 #define SINGER_MUTE         0x00400000
 #define SINGER_INPUT_CD     0x00300000
@@ -857,13 +858,15 @@ static int16_t psc_gain(int16_t v, unsigned g)
 /*
  * A frame of recorded samples, through Singer's input gain. The host
  * delivers them in bursts, so they wait until there are IN_DELAY_MS more
- * than a frame; after a gap, they wait again. Too many (the host's clock
+ * than a frame (IN_STREAM_MS for a stream, whose writer sends bigger
+ * pieces); after a gap, they wait again. Too many (the host's clock
  * ran ahead) are dropped. The CD input has nothing.
  */
 static void psc_record(MacPSCState *s, hwaddr base, uint32_t size)
 {
     uint32_t fill = (s->in_tail - s->in_head + IN_RING) % IN_RING;
-    uint32_t target = MIN(size + psc_snd_rate(s) * IN_DELAY_MS / 1000,
+    uint32_t delay = s->wav ? IN_STREAM_MS : IN_DELAY_MS;
+    uint32_t target = MIN(size + psc_snd_rate(s) * delay / 1000,
                           IN_RING / 3);
     bool mic = (s->singer_ctl & SINGER_INPUT_CD) != SINGER_INPUT_CD;
     unsigned gl = extract32(s->singer_ctl, 16, 4);

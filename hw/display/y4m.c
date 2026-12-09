@@ -35,10 +35,10 @@ struct Y4MStream {
     int cw, ch;                 /* the chroma planes, 0 for mono */
     bool full_range;
     size_t frame_size;
-    uint8_t *data;
+    uint8_t *data;              /* the frame coming in */
     size_t have;
 
-    uint32_t *rgb;              /* the newest frame, w x h */
+    uint8_t *latest;            /* the newest complete frame */
     bool have_frame;
     int64_t last_byte_ms;
     int64_t last_frame_ms;
@@ -53,7 +53,7 @@ void y4m_free(Y4MStream *s)
 {
     if (s) {
         g_free(s->data);
-        g_free(s->rgb);
+        g_free(s->latest);
         g_free(s);
     }
 }
@@ -127,9 +127,9 @@ static bool y4m_parse_header(Y4MStream *s, char *line)
         s->ch = mono ? 0 : ch;
         s->frame_size = (size_t)w * h + 2 * (size_t)s->cw * s->ch;
         g_free(s->data);
-        g_free(s->rgb);
+        g_free(s->latest);
         s->data = g_malloc(s->frame_size);
-        s->rgb = g_new0(uint32_t, w * h);
+        s->latest = g_malloc(s->frame_size);
         s->have_frame = false;
     }
     return true;
@@ -140,43 +140,46 @@ static uint8_t clamp8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-/* the planes, now complete, into RGB */
-static void y4m_convert(Y4MStream *s)
+/*
+ * A frame is complete: it becomes the newest. It is only converted when
+ * it is grabbed, and only the pixels that are wanted.
+ */
+static void y4m_frame_done(Y4MStream *s)
 {
-    const uint8_t *yp = s->data;
-    const uint8_t *up = yp + (size_t)s->w * s->h;
-    const uint8_t *vp = up + (size_t)s->cw * s->ch;
-    uint32_t *d = s->rgb;
-    int x, y, c, u, v, r, g, b;
+    uint8_t *t = s->latest;
 
-    for (y = 0; y < s->h; y++) {
-        int cy = s->ch ? y * s->ch / s->h : 0;
-
-        for (x = 0; x < s->w; x++) {
-            c = yp[y * s->w + x];
-            if (s->cw) {
-                int cx = x * s->cw / s->w;
-
-                u = up[cy * s->cw + cx] - 128;
-                v = vp[cy * s->cw + cx] - 128;
-            } else {
-                u = v = 0;
-            }
-            if (s->full_range) {
-                r = c + ((359 * v) >> 8);
-                g = c - ((88 * u + 183 * v) >> 8);
-                b = c + ((454 * u) >> 8);
-            } else {
-                c = 298 * (c - 16);
-                r = (c + 409 * v + 128) >> 8;
-                g = (c - 100 * u - 208 * v + 128) >> 8;
-                b = (c + 516 * u + 128) >> 8;
-            }
-            *d++ = clamp8(r) << 16 | clamp8(g) << 8 | clamp8(b);
-        }
-    }
+    s->latest = s->data;
+    s->data = t;
     s->have_frame = true;
     s->last_frame_ms = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+}
+
+/* the pixel at (x, y) of the newest frame, as 0x00RRGGBB */
+static uint32_t y4m_pixel(Y4MStream *s, int x, int y)
+{
+    const uint8_t *yp = s->latest;
+    const uint8_t *up = yp + (size_t)s->w * s->h;
+    const uint8_t *vp = up + (size_t)s->cw * s->ch;
+    int c = yp[y * s->w + x];
+    int u = 0, v = 0, r, g, b;
+
+    if (s->cw) {
+        size_t i = (size_t)(y * s->ch / s->h) * s->cw + x * s->cw / s->w;
+
+        u = up[i] - 128;
+        v = vp[i] - 128;
+    }
+    if (s->full_range) {
+        r = c + ((359 * v) >> 8);
+        g = c - ((88 * u + 183 * v) >> 8);
+        b = c + ((454 * u) >> 8);
+    } else {
+        c = 298 * (c - 16);
+        r = (c + 409 * v + 128) >> 8;
+        g = (c - 100 * u - 208 * v + 128) >> 8;
+        b = (c + 516 * u + 128) >> 8;
+    }
+    return clamp8(r) << 16 | clamp8(g) << 8 | clamp8(b);
 }
 
 /* a whole line has come, in the header or frame line states */
@@ -216,7 +219,7 @@ void y4m_feed(Y4MStream *s, const uint8_t *buf, size_t len)
             buf += n;
             len -= n;
             if (s->have == s->frame_size) {
-                y4m_convert(s);
+                y4m_frame_done(s);
                 s->state = Y4M_FRAME_LINE;
             }
             continue;
@@ -244,8 +247,7 @@ bool y4m_signal(Y4MStream *s)
 
 bool y4m_grab(Y4MStream *s, uint32_t *dst, int w, int h)
 {
-    int x, y, cw, ch, x0, y0;
-    const uint32_t *row;
+    int x, y, cw, ch, x0, y0, sy;
 
     if (!s->have_frame) {
         return false;
@@ -261,9 +263,9 @@ bool y4m_grab(Y4MStream *s, uint32_t *dst, int w, int h)
     x0 = (s->w - cw) / 2;
     y0 = (s->h - ch) / 2;
     for (y = 0; y < h; y++) {
-        row = s->rgb + (y0 + y * ch / h) * s->w + x0;
+        sy = y0 + y * ch / h;
         for (x = 0; x < w; x++) {
-            *dst++ = row[x * cw / w];
+            *dst++ = y4m_pixel(s, x0 + x * cw / w, sy);
         }
     }
     return true;

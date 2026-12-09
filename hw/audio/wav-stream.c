@@ -94,8 +94,9 @@ static void wav_stream_input(WavStream *s, int16_t l, int16_t r)
     while (s->step && s->pos < 0x10000) {
         int f = s->pos;
 
-        s->frame(s->opaque, s->prev_l + (((l - s->prev_l) * f) >> 16),
-                 s->prev_r + (((r - s->prev_r) * f) >> 16));
+        s->frame(s->opaque,
+                 s->prev_l + (int)(((int64_t)(l - s->prev_l) * f) >> 16),
+                 s->prev_r + (int)(((int64_t)(r - s->prev_r) * f) >> 16));
         s->pos += s->step;
     }
     s->pos -= 0x10000;
