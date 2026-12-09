@@ -1488,16 +1488,17 @@ static int via1_cuda_command(MOS6522Q800VIA1State *v1s, const uint8_t *in,
     case CUDA_GET_SET_IIC:
         /*
          * The I2C address byte (bit 0 set to read), then the bytes to
-         * write; a read returns one byte. Nothing comes back from an
-         * address nobody answers, and a write there is an error: the
-         * TV software takes a write that goes through for a tuner.
+         * write; a read returns one byte. A read or write to an address
+         * nobody answers is an error: the TV software takes a write that
+         * goes through for a tuner, and the FM radio picks its band by
+         * which chip answers a read (0x43 Japan, 0xB5 US, 0xC1 Europe).
          */
         if (in_len < 1) {
             return -1;
         }
         if (in[0] & 1) {
             if (i2c_start_recv(v1s->iic, in[0] >> 1)) {
-                return 0;
+                return -1;
             }
             out[0] = i2c_recv(v1s->iic);
             i2c_nack(v1s->iic);
