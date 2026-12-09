@@ -64,6 +64,8 @@ struct MacCivicState {
     struct Y4MStream *y4m;
     struct SAA7191State *decoder;
     struct SAA7186State *scaler;
+    struct MacTVTunerState *tuner;  /* a TV tuner card, if any */
+    uint32_t snow_seed;
     QEMUTimer *video_timer;
     bool vdc_pending;           /* a frame is done (VDCInt) */
     bool video_fresh;           /* a new frame to show */

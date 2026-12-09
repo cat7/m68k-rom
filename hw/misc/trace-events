@@ -512,3 +512,11 @@ mac_iop_send(int kind, int chan, int b0, int b1, int b2, int b3) "iop%d send cha
 mac_iop_recv(int kind, int chan, int b0, int b1, int b2, int b3) "iop%d recv chan %d: %02x %02x %02x %02x"
 mac_iop_recv_done(int kind, int chan) "iop%d recv chan %d done"
 mac_iop_floppy(int kind, int drive, int err) "request %d drive %d: %d"
+
+# mac_tvtuner.c
+mac_tv_tuner_tune(uint16_t divider, uint8_t control, uint8_t band, uint64_t hz) "divider 0x%04x control 0x%02x band 0x%02x: %" PRIu64 " Hz"
+tda9850_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+mac_fm_radio_tune(uint32_t reg, uint64_t hz) "register 0x%07x: %" PRIu64 " Hz"
+mac_fm_radio_port(uint8_t val, unsigned nbits, unsigned pos) "port 0x%02x bits %u read pos %u"
+mac_fm_radio_read(uint8_t val, unsigned pos) "read 0x%02x at pos %u"
+mac_fm_radio_latch(uint32_t shift, unsigned nbits) "latch 0x%08x (%u bits)"

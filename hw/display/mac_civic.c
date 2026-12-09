@@ -45,6 +45,7 @@
 #include "ui/pixel_ops.h"
 #include "hw/display/mac_civic.h"
 #include "hw/display/saa71xx.h"
+#include "hw/misc/mac_tvtuner.h"
 #include "hw/display/y4m.h"
 #include "chardev/char.h"
 #include "hostcam.h"
@@ -444,6 +445,22 @@ static void civic_bars(MacCivicState *s, uint32_t *d, unsigned w,
 }
 
 /* the next picture into the buffer, in the scaler's size and format */
+/* what a TV shows on a channel with no station */
+static void civic_snow(MacCivicState *s, uint32_t *dst, unsigned n)
+{
+    uint32_t x = s->snow_seed ?: 1;
+    unsigned v;
+
+    while (n--) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        v = (x & 0xff) * (x >> 24 & 0xff) >> 8;
+        *dst++ = v << 16 | v << 8 | v;
+    }
+    s->snow_seed = x;
+}
+
 static void civic_capture(MacCivicState *s)
 {
     uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
@@ -472,7 +489,9 @@ static void civic_capture(MacCivicState *s)
         s->video_h = h;
     }
     src = s->video_src;
-    if (s->video_in == VIDEO_IN_BARS) {
+    if (s->tuner && !mac_tv_tuner_signal(s->tuner)) {
+        civic_snow(s, src, w * h);
+    } else if (s->video_in == VIDEO_IN_BARS) {
         civic_bars(s, src, w, h);
     } else if (s->video_in == VIDEO_IN_STREAM) {
         if (!y4m_grab(s->y4m, src, w, h)) {
@@ -534,6 +553,12 @@ static void civic_video_tick(void *opaque)
 
     if (s->video_in == VIDEO_IN_STREAM) {
         s->decoder->signal = y4m_signal(s->y4m);
+    } else {
+        s->decoder->signal = s->video_in != VIDEO_IN_NONE;
+    }
+    /* with a tuner, only a channel where something plays has a picture */
+    if (s->tuner && !mac_tv_tuner_signal(s->tuner)) {
+        s->decoder->signal = false;
     }
     if (s->video_in != VIDEO_IN_NONE && saa7186_running(s->scaler) &&
         !civic_reg(s, R_VDC_CLK, 1)) {
@@ -932,6 +957,8 @@ static const Property civic_properties[] = {
                      SAA7191State *),
     DEFINE_PROP_LINK("scaler", MacCivicState, scaler, TYPE_SAA7186,
                      SAA7186State *),
+    DEFINE_PROP_LINK("tuner", MacCivicState, tuner, TYPE_MAC_TV_TUNER,
+                     MacTVTunerState *),
 };
 
 static void civic_class_init(ObjectClass *oc, const void *data)

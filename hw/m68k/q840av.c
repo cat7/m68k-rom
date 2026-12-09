@@ -54,6 +54,7 @@
 #include "hw/misc/mac_psc.h"
 #include "hw/display/mac_civic.h"
 #include "hw/display/saa71xx.h"
+#include "hw/misc/mac_tvtuner.h"
 #include "hw/scsi/esp.h"
 #include "hw/net/mac_mace.h"
 #include "hw/block/mac_newage.h"
@@ -124,6 +125,7 @@ struct Q840AVMachineState {
 
     uint32_t ymca_regs[0x800 / 4];
     uint8_t ymca_id;
+    bool tv_tuner;              /* an Apple TV/FM Radio card */
 };
 
 static void q840av_set_ipl(void *opaque, int n, int level)
@@ -263,6 +265,7 @@ static void q840av_init(MachineState *machine)
     SysBusDevice *sysbus;
     DeviceState *dev;
     I2CSlave *decoder, *scaler;
+    DeviceState *tuner = NULL, *tda, *radio;
     BusState *adb_bus;
     DriveInfo *dinfo;
     ESPState *esp;
@@ -379,6 +382,32 @@ static void q840av_init(MachineState *machine)
     scaler = i2c_slave_create_simple(m->via1.iic, TYPE_SAA7186,
                                      SAA7186_I2C_ADDR);
 
+    /*
+     * The TV/FM Radio card was made for the Performa 6200 and 630 family,
+     * whose video-in card has the tuner connector; the software finds it
+     * here all the same, on the I2C bus next to the decoder.
+     */
+    if (m->tv_tuner) {
+        tuner = qdev_new(TYPE_MAC_TV_TUNER);
+        qdev_prop_set_uint8(tuner, "address", MAC_TV_TUNER_I2C_ADDR);
+        object_property_add_child(OBJECT(machine), "tuner",
+                                  OBJECT(tuner));
+        qdev_realize_and_unref(tuner, BUS(m->via1.iic), &error_fatal);
+        tda = qdev_new(TYPE_TDA9850);
+        qdev_prop_set_uint8(tda, "address", TDA9850_I2C_ADDR);
+        object_property_set_link(OBJECT(tda), "tuner", OBJECT(tuner),
+                                 &error_abort);
+        object_property_add_child(OBJECT(machine), "tv-sound-decoder",
+                                  OBJECT(tda));
+        qdev_realize_and_unref(tda, BUS(m->via1.iic), &error_fatal);
+        radio = qdev_new(TYPE_MAC_FM_RADIO);
+        qdev_prop_set_uint8(radio, "address", MAC_FM_RADIO_I2C_ADDR);
+        object_property_set_link(OBJECT(radio), "tuner", OBJECT(tuner),
+                                 &error_abort);
+        object_property_add_child(OBJECT(machine), "radio", OBJECT(radio));
+        qdev_realize_and_unref(radio, BUS(m->via1.iic), &error_fatal);
+    }
+
     /* Civic video; VBL on the PSC's slot line 6 */
     object_initialize_child(OBJECT(machine), "civic", &m->civic,
                             TYPE_MAC_CIVIC);
@@ -387,6 +416,10 @@ static void q840av_init(MachineState *machine)
                              &error_abort);
     object_property_set_link(OBJECT(dev), "scaler", OBJECT(scaler),
                              &error_abort);
+    if (tuner) {
+        object_property_set_link(OBJECT(dev), "tuner", OBJECT(tuner),
+                                 &error_abort);
+    }
     if (graphic_width && graphic_height) {
         qdev_prop_set_uint32(dev, "width", graphic_width);
         qdev_prop_set_uint32(dev, "height", graphic_height);
@@ -530,6 +563,16 @@ static void q840av_machine_reset(MachineState *machine, ResetType type)
     q840av_cpu_reset(Q840AV_MACHINE(machine));
 }
 
+static bool q840av_get_tv_tuner(Object *obj, Error **errp)
+{
+    return Q840AV_MACHINE(obj)->tv_tuner;
+}
+
+static void q840av_set_tv_tuner(Object *obj, bool value, Error **errp)
+{
+    Q840AV_MACHINE(obj)->tv_tuner = value;
+}
+
 static void q840av_class_init(ObjectClass *oc, const void *data)
 {
     static const char * const valid_cpu_types[] = {
@@ -550,6 +593,11 @@ static void q840av_class_init(ObjectClass *oc, const void *data)
     mac_scsi_compat_add(mc);
     machine_add_audiodev_property(mc);
     calib_governor_add_machine_property(oc);
+    object_class_property_add_bool(oc, "tv-tuner", q840av_get_tv_tuner,
+                                   q840av_set_tv_tuner);
+    object_class_property_set_description(oc, "tv-tuner",
+        "Add an Apple TV/FM Radio tuner card (US); its channels show "
+        "what comes in at the video and sound inputs");
 }
 
 static const TypeInfo q840av_machine_types[] = {

@@ -563,6 +563,34 @@
   'data': { 'offset': 'int', 'qom-path': 'str' } }
 
 ##
+# @TUNER_CHANGED:
+#
+# Emitted when the guest tunes an emulated TV or radio tuner to a new
+# frequency, so that whatever feeds the machine's video and sound
+# inputs can switch to what plays there.
+#
+# @qom-path: path to the tuner in the QOM tree
+#
+# @band: "tv" or "fm"
+#
+# @frequency: the new frequency in Hz (for TV the picture carrier)
+#
+# @station: whether the tuner's station list has something there
+#
+# Since: 11.2
+#
+# .. qmp-example::
+#
+#     <- { "event": "TUNER_CHANGED",
+#          "data": { "qom-path": "/machine/tuner", "band": "tv",
+#                    "frequency": 55250000, "station": true },
+#          "timestamp": { "seconds": 1267020223, "microseconds": 435656 } }
+##
+{ 'event': 'TUNER_CHANGED',
+  'data': { 'qom-path': 'str', 'band': 'str', 'frequency': 'uint64',
+            'station': 'bool' } }
+
+##
 # @VFU_CLIENT_HANGUP:
 #     Emitted when the client of a TYPE_VFIO_USER_SERVER closes the
 #     communication channel

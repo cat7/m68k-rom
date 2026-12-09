@@ -93,6 +93,7 @@ config Q840AV
     select MAC_VIA
     select MAC_PSC
     select MAC_CIVIC
+    select MAC_TVTUNER
     select MAC_MACE
     select MAC_NEWAGE
     select NUBUS

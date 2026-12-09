@@ -258,6 +258,10 @@ config MAC_OSS
 config MAC_PSEUDOVIA
     bool
 
+config MAC_TVTUNER
+    bool
+    select I2C
+
 config MAC_PSC
     bool
 
