@@ -181,6 +181,7 @@ typedef struct dsp3210_emu {
     int      do_active;
     int      do_lock;      /* dolock: interrupts disabled for the loop */
     uint32_t do_start, do_end, do_count;
+    uint32_t do_left;                  /* instructions left in this pass */
 
     /* --- exception state [IM §7.5] --- */
     int      level;              /* DSP3210_LVL_* */
@@ -240,7 +241,7 @@ typedef struct dsp3210_emu {
     dsp3210_accslot sh_a_pipe[3][4];
     uint8_t  sh_dau_flag_pipe[4];
     int      sh_do_active, sh_do_lock;
-    uint32_t sh_do_start, sh_do_end, sh_do_count;
+    uint32_t sh_do_start, sh_do_end, sh_do_count, sh_do_left;
 
     /* --- memory --- */
     uint8_t  *mem;          /* flat external memory at address 0 */

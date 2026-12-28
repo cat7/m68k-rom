@@ -171,7 +171,7 @@ static void take_interrupt(dsp3210_emu *s, int vn)
     memcpy(s->sh_dau_flag_pipe, s->dau_flag_pipe, sizeof s->dau_flag_pipe);
     s->sh_do_active = s->do_active; s->sh_do_lock = s->do_lock;
     s->sh_do_start = s->do_start;   s->sh_do_end = s->do_end;
-    s->sh_do_count = s->do_count;
+    s->sh_do_count = s->do_count;   s->sh_do_left = s->do_left;
     s->do_active = 0;
     /* the not-yet-executed instruction at the resume address goes into
      * the instruction shadow register — as prefetched, i.e. under the
@@ -204,7 +204,7 @@ static void do_ireturn(dsp3210_emu *s)
                sizeof s->dau_flag_pipe);
         s->do_active = s->sh_do_active; s->do_lock = s->sh_do_lock;
         s->do_start = s->sh_do_start;   s->do_end = s->sh_do_end;
-        s->do_count = s->sh_do_count;
+        s->do_count = s->sh_do_count;   s->do_left = s->sh_do_left;
         s->level = DSP3210_LVL_BASE;
     }
     /* No latent instruction: the word after ireturn is never executed.
@@ -1018,6 +1018,7 @@ static int exec_insn(dsp3210_emu *s, uint32_t w)
         s->do_start = s->pc;           /* next instruction */
         s->do_end = s->pc + 4u * k;    /* K+1 instructions */
         s->do_count = count;           /* L+1 / (rM&0x7FF)+1 iterations */
+        s->do_left = k + 2;            /* the body, and this do on the back edge */
         break;
     }
     case 0x24: {                       /* 4b: rD = rS <<| N — N<<16 | rS,
@@ -1133,13 +1134,17 @@ int dsp3210_step(dsp3210_emu *s)
         st = exec_insn(s, w);
     }
 
-    /* do-loop back-edge [DO page]: after the last instruction of the
-     * body, loop while iterations remain.  (An error exception inside
-     * the body clears do_active, so this is skipped on abort.) */
-    if (s->do_active && addr == s->do_end) {
+    /* do-loop back-edge [DO page]: after as many instructions as the
+     * body has, loop while iterations remain.  The loop counts
+     * instructions, not addresses: Apple's HDLC transmitter branches from
+     * the body to nops past its end, which make up the pass.  (An error
+     * exception inside the body clears do_active, so this is skipped on
+     * abort.) */
+    if (s->do_active && --s->do_left == 0) {
         if (--s->do_count == 0) {
             s->do_active = 0;
         } else {
+            s->do_left = (s->do_end - s->do_start) / 4 + 1;
             s->pc = s->do_start;
             s->npc = s->do_start + 4;
         }

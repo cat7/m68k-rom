@@ -133,10 +133,18 @@ static void da_postmod(dsp3210_emu *s, unsigned p, unsigned i, int size)
  * (exception already raised).  Memory words are NOT interpreted here —
  * the caller converts .raw as float/int/byte as the instruction needs;
  * .val is filled with the accumulator value for register-direct fields. */
-static int da_read(dsp3210_emu *s, unsigned f, int size, da_opnd *o)
+/* x_preg: the X operand's pointer register when this is the Y operand of
+ * an instruction whose X is in memory, else 0.  Y with p = 15 reads
+ * through it, as X's post-modify left it, and post-modifies it with its
+ * own I bits, as Z with p = 15 does; Apple's sin/cos and energy loops
+ * read their tables as X and Y this way. */
+static int da_read(dsp3210_emu *s, unsigned f, int size, da_opnd *o,
+                   unsigned x_preg)
 {
     unsigned p = (f >> 3) & 15, i = f & 7;
     memset(o, 0, sizeof *o);
+    if (p == 15 && x_preg)
+        p = x_preg;
     if (p == 0 || p == 15) {           /* register direct (or reserved) */
         o->from_acc = 1;
         o->acc = i & 3;
@@ -372,7 +380,7 @@ static int exec_da_special(dsp3210_emu *s, uint32_t w)
     uint32_t zbits = 0;
     double res = s->a[n].d;
 
-    if (da_read(s, y, ysz, &Y))
+    if (da_read(s, y, ysz, &Y, 0))
         return DSP3210_STEP_OK;
     zw = da_z_writes(z, &Y);
 
@@ -549,9 +557,9 @@ static int exec_da(dsp3210_emu *s, uint32_t w)
      * [IM §8.2.6, Figure 8-12].  It only matters when one pointer
      * register is post-modified in both fields (which the assembler
      * rejects), but there is no reason not to match the hardware. */
-    if (da_read(s, xf, 4, &X))
+    if (da_read(s, xf, 4, &X, 0))
         return DSP3210_STEP_OK;
-    if (da_read(s, yf, 4, &Y))
+    if (da_read(s, yf, 4, &Y, X.is_mem ? X.preg : 0))
         return DSP3210_STEP_OK;
     zw = da_z_writes(zf, &Y);
 
