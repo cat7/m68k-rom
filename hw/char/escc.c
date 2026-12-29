@@ -753,6 +753,13 @@ static void escc_mem_write(void *opaque, hwaddr addr,
         s->tx = val;
         if (s->peer) {
             s->peer->tx(s->peer_opaque, val);
+            /*
+             * Local loopback still brings the byte back: the GeoPort
+             * software tests the port that way before it opens the adapter
+             */
+            if (s->wregs[W_MISC2] & MISC2_LCL_LOOP) {
+                put_queue(s, s->tx);
+            }
         } else if (s->wregs[W_TXCTRL2] & TXCTRL2_TXEN) { /* tx enabled */
             if (s->wregs[W_MISC2] & MISC2_LCL_LOOP) {
                 serial_receive_byte(s, s->tx);
