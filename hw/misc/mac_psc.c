@@ -8,6 +8,13 @@
  * receive and transmit, floppy, SCC) and the sound engine that streams the
  * Singer codec's samples from and to memory.
  *
+ * DMA channels: 0 SCSI, 1 and 2 Ethernet receive and transmit, 3 floppy,
+ * 4 and 5 the SCC's channels A and B on their /W//REQ pins, 6 channel A's
+ * transmitter on its /DTR//REQ pin (Mac OS receives on 4 and transmits on
+ * 5 and 6). Command bit 14 is a circular mode, as the GeoPort's serial
+ * layer uses it: set 0 moves the data, and when its count runs out it
+ * starts over from set 1's address and count and sets IF.
+ *
  * Pseudo-VIA2 ($50F02000): VIA register n at n * $200, byte wide; only the
  * IFR (13), IER (14) and the slot register (1 and 15, active low) work, the
  * ACR (11) and PCR (12) read fixed values.
@@ -92,11 +99,15 @@
 #define CMD_TERMCNT     0x0400
 #define CMD_ENABLED     0x0800
 #define CMD_IE          0x1000
+#define CMD_CIRCULAR    0x4000
 
 #define DMA_SCSI        0
 #define DMA_ENET_RX     1
 #define DMA_ENET_TX     2
 #define DMA_FDC         3
+#define DMA_SCCA        4
+#define DMA_SCCB        5
+#define DMA_SCCA_TX     6
 
 #define ENET_RX_SLOT    0x800       /* one received frame per 2 KB */
 
@@ -351,6 +362,148 @@ static void psc_enet_tx(MacPSCState *s)
     }
 }
 
+/*
+ * The SCC channels: a byte at a time while the SCC's request pin asks for
+ * one in the direction the set moves, going on in the other set when one
+ * runs out. Channel A's transmit channel sends while the transmitter is
+ * on: the serial driver of Mac OS keeps /W//REQ A on the receiver and
+ * /DTR//REQ A off. A circular stream goes out at the pace of the GeoPort
+ * adapter's clock.
+ */
+static void psc_dsp_run(void *opaque);
+
+/*
+ * The bytes SCC A's receive DMA takes before it moves to its other block,
+ * or -1 when it isn't running circular
+ */
+int mac_psc_scc_rx_left(MacPSCState *s)
+{
+    MacPSCDMASet *set = &s->dma_set[DMA_SCCA][0];
+
+    if (!(set->cmd & CMD_CIRCULAR) || !(set->cmd & CMD_DIR) || !set->count) {
+        return -1;
+    }
+    return set->count - (s->dma_set[DMA_SCCA][1].count & 3);
+}
+
+/* whether SCC A's transmit DMA runs its circular stream */
+bool mac_psc_scc_tx_streaming(MacPSCState *s)
+{
+    MacPSCDMASet *set = &s->dma_set[DMA_SCCA_TX][0];
+
+    return (set->cmd & CMD_CIRCULAR) && !(set->cmd & CMD_DIR) &&
+           !(s->dma_ctrl[DMA_SCCA_TX] & CTRL_PAUSE) && set->count;
+}
+
+/* the bytes SCC A's transmit DMA sends before it switches blocks; -1 if none */
+int mac_psc_scc_tx_left(MacPSCState *s)
+{
+    if (!mac_psc_scc_tx_streaming(s)) {
+        return -1;
+    }
+    return s->dma_set[DMA_SCCA_TX][0].count -
+           (s->dma_set[DMA_SCCA_TX][1].count & 3);
+}
+
+void mac_psc_scc_dma(void *opaque)
+{
+    static const struct {
+        int c;
+        ESCCChnID ch;
+    } chans[] = {
+        { DMA_SCCA, escc_chn_a },
+        { DMA_SCCB, escc_chn_b },
+        { DMA_SCCA_TX, escc_chn_a },
+    };
+    MacPSCState *s = opaque;
+    MacPSCDMASet *set;
+    uint32_t rest;
+    bool circular, to_mem, asks;
+    unsigned i;
+    int c;
+
+    if (!s->scc || s->scc_pumping) {
+        return;
+    }
+    s->scc_pumping = true;
+    for (i = 0; i < ARRAY_SIZE(chans); i++) {
+        c = chans[i].c;
+        for (;;) {
+            circular = s->dma_set[c][0].cmd & CMD_CIRCULAR;
+            if (circular) {
+                if ((s->dma_ctrl[c] & CTRL_PAUSE) || !s->dma_set[c][0].count) {
+                    break;
+                }
+                set = &s->dma_set[c][0];
+            } else if (!(set = psc_ready_set(s, c))) {
+                break;
+            }
+            rest = s->dma_set[c][1].count & 3;
+            to_mem = set->cmd & CMD_DIR;
+            if (c == DMA_SCCA_TX) {
+                asks = !to_mem && escc_tx_enabled(s->scc, chans[i].ch) &&
+                       (!circular ||
+                        (s->scc_tx_credit && s->scc_tx_credit(s->geoport)));
+            } else {
+                switch (escc_wreq(s->scc, chans[i].ch, &asks)) {
+                case ESCC_WREQ_RX:
+                    asks = asks && to_mem;
+                    break;
+                case ESCC_WREQ_TX:
+                    asks = asks && !to_mem;
+                    break;
+                default:
+                    asks = false;
+                }
+            }
+            if (!asks) {
+                break;
+            }
+            if (to_mem) {
+                stb_phys(s->dma_as, set->addr,
+                         escc_dma_read(s->scc, chans[i].ch));
+            } else {
+                escc_dma_write(s->scc, chans[i].ch,
+                               ldub_phys(s->dma_as, set->addr));
+            }
+            set->addr++;
+            set->count--;
+            /*
+             * A circular channel moves whole 4-byte frames, in two blocks
+             * that take turns: set 1's address, and that plus its count
+             * rounded up to 4. The GeoPort's serial layer gives a count of
+             * $142 and reads $140 bytes at its base and at base + $144.
+             */
+            if (circular && set->count <= rest) {
+                uint32_t base = s->dma_set[c][1].addr;
+                uint32_t count = s->dma_set[c][1].count;
+
+                s->circ_second[c] = !s->circ_second[c];
+                set->addr = s->circ_second[c] ? base + ((count + 3) & ~3u)
+                                              : base;
+                /*
+                 * the control register's set bit tells which block the DMA
+                 * is in: the driver takes the other one at the interrupt
+                 */
+                s->dma_ctrl[c] = (s->dma_ctrl[c] & ~CTRL_SET) |
+                                 s->circ_second[c];
+                set->count = count;
+                /*
+                 * The DSP takes a frame's start at once, and the driver's
+                 * interrupt code reads the frame it's in to tell it where
+                 * the stream begins: it must be up to date by then.
+                 */
+                psc_dsp_run(s);
+                set->cmd |= CMD_IF;
+                psc_update_dma_irq(s);
+            } else if (!set->count) {
+                psc_dma_set_done(s, c);
+            }
+        }
+    }
+    s->scc_pumping = false;
+}
+
 /* a channel was (re)programmed */
 static void psc_dma_kick(MacPSCState *s, int c)
 {
@@ -365,6 +518,11 @@ static void psc_dma_kick(MacPSCState *s, int c)
         break;
     case DMA_ENET_TX:
         psc_enet_tx(s);
+        break;
+    case DMA_SCCA:
+    case DMA_SCCB:
+    case DMA_SCCA_TX:
+        mac_psc_scc_dma(s);
         break;
     }
 }
@@ -388,7 +546,8 @@ static void psc_dma_kick(MacPSCState *s, int c)
 /* the BIO register reads back each pin and its output bit */
 static uint32_t psc_dsp_bio_read(MacPSCState *s)
 {
-    uint8_t pins = s->dsp_bio & s->dsp_bioc;
+    uint8_t pins = (s->dsp_bio & s->dsp_bioc) |
+                   (s->dsp_pins_in & ~s->dsp_bioc);
     uint32_t v = 0;
     int i;
 
@@ -534,16 +693,27 @@ static void psc_dsp_timer_tick(MacPSCState *s, uint32_t slots)
     }
 }
 
-static void psc_dsp_run(void *opaque)
+/* the DSP's time up to @now, or as much of it as one go takes */
+static void psc_dsp_run_to(MacPSCState *s, int64_t now)
 {
-    MacPSCState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t steps = muldiv64(now - s->dsp_last_ns, s->dsp_hz / 4,
-                             NANOSECONDS_PER_SECOND);
+    int64_t steps;
     int64_t i;
     int st;
     bool behind = false;
 
+    /*
+     * never past a frame that is due but not given yet: the frame timer
+     * may be late, and the DSP must get the frame's pulse at its time
+     */
+    if ((s->snd_com & SNDCOM_FRMIE) && timer_pending(s->frame_timer) &&
+        now > s->frame_due_ns) {
+        now = s->frame_due_ns;
+    }
+    if (s->dsp_in_run || now <= s->dsp_last_ns) {
+        return;
+    }
+    steps = muldiv64(now - s->dsp_last_ns, s->dsp_hz / 4,
+                     NANOSECONDS_PER_SECOND);
     if (!s->dsp_running || s->dsp_dead) {
         s->dsp_last_ns = now;
         return;
@@ -553,6 +723,7 @@ static void psc_dsp_run(void *opaque)
      * owed, and done in the next goes, so the DSP keeps up with the
      * sound frames.
      */
+    s->dsp_in_run = true;
     if (steps > DSP_MAX_STEPS) {
         steps = DSP_MAX_STEPS;
         s->dsp_last_ns += muldiv64(steps, NANOSECONDS_PER_SECOND,
@@ -578,16 +749,32 @@ static void psc_dsp_run(void *opaque)
                           "0x%08x\n", dsp3210_step_name(st),
                           s->dsp->cur_insn);
             s->dsp_dead = true;
+            s->dsp_in_run = false;
             calib_governor_set_coproc_busy(false);
             return;
         }
     }
+    s->dsp_in_run = false;
     trace_mac_psc_dsp_slice(i, s->dsp->cur_insn, s->dsp->waiting,
                             s->dsp->pending, s->dsp->emr);
     /* the 68040's polling loops wait at real speed while it works */
     calib_governor_set_coproc_busy(!s->dsp->waiting ||
                                    now - s->dsp_start_ns < DSP_BOOT_NS);
-    timer_mod(s->dsp_timer, behind ? now : now + DSP_SLICE_NS);
+    timer_mod(s->dsp_timer, behind ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+                                   : qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                     DSP_SLICE_NS);
+}
+
+static void psc_dsp_run(void *opaque)
+{
+    MacPSCState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    psc_dsp_run_to(s, now);
+    /* with nothing owed it did nothing, but it runs on */
+    if (s->dsp_running && !s->dsp_dead && !timer_pending(s->dsp_timer)) {
+        timer_mod(s->dsp_timer, now + DSP_SLICE_NS);
+    }
 }
 
 /* DSPRESET held or released */
@@ -620,14 +807,31 @@ void mac_psc_cpu_reset(MacPSCState *s)
     psc_dsp_set_reset(s, true);
 }
 
-/* a sound frame: IR1 to the DSP; an untaken one is an overrun */
-static void psc_dsp_frame(MacPSCState *s)
+/*
+ * a sound frame, due at @at: IR1 to the DSP; an untaken one is an
+ * overrun. The frame timer may fire late, but the DSP gets its pulse at
+ * the frame's own time, so each of its frames is as long as on the real
+ * machine.
+ */
+static void psc_dsp_frame(MacPSCState *s, int64_t at)
 {
     if (!s->dsp_running || s->dsp_dead) {
         return;
     }
-    /* the DSP's time up to this frame first: its timer may be late */
-    psc_dsp_run(s);
+    int64_t now = at;
+    int go;
+
+    /*
+     * the DSP's time up to this frame first, all of it: an untaken frame
+     * it was never given the time for is no overrun
+     */
+    for (go = 0; go < 50 && s->dsp_last_ns < now &&
+                 s->dsp_running && !s->dsp_dead; go++) {
+        psc_dsp_run_to(s, now);
+    }
+    if (!s->dsp_running || s->dsp_dead) {
+        return;
+    }
     trace_mac_psc_dsp_frame(s->dsp->pending);
     if (s->dsp->pending & (1u << DSP3210_VEC_EXT1)) {
         trace_mac_psc_dsp_overrun(s->dsp->cur_insn);
@@ -678,6 +882,7 @@ static void psc_arm_frame(MacPSCState *s)
     int64_t when = s->snd_epoch_ns +
                    muldiv64(samples, NANOSECONDS_PER_SECOND, psc_snd_rate(s));
 
+    s->frame_due_ns = when;
     timer_mod(s->frame_timer, when);
 }
 
@@ -906,6 +1111,7 @@ static void psc_frame(void *opaque)
     uint32_t size = psc_snd_size(s);
     uint32_t half = s->frame_next & 1;
     uint32_t i, base, next;
+    int64_t at;
     int16_t l, r;
     bool mute;
 
@@ -928,10 +1134,18 @@ static void psc_frame(void *opaque)
     if (s->snd_com & SNDCOM_INEN) {
         psc_record(s, s->snd_in_base + half * size * 4, size);
     }
+    /* the frame's own time: the timer may be late */
+    at = s->snd_epoch_ns + muldiv64((uint64_t)s->frame_next * size,
+                                    NANOSECONDS_PER_SECOND, psc_snd_rate(s));
     if (s->snd_com & SNDCOM_FRMIE) {
-        psc_dsp_frame(s);
+        psc_dsp_frame(s, at);
         s->ifr |= PV_SND_FRAME;
         psc_update_ipl(s);
+    }
+    if (s->frame_hook) {
+        s->frame_hook(s->geoport, at,
+                      muldiv64(size, NANOSECONDS_PER_SECOND,
+                               psc_snd_rate(s)));
     }
     s->frame_next++;
     psc_arm_frame(s);
@@ -1101,7 +1315,12 @@ static void psc_dma_ctrl_write(MacPSCState *s, int c, uint16_t val)
             *ctrl |= CTRL_FROZEN;
         }
         if (val & CTRL_FLUSH) {
+            /*
+             * a flush ends the current set with what it has moved: it is
+             * done, as when its count runs out, which the Mac waits for
+             */
             s->dma_set[c][*ctrl & CTRL_SET].cmd &= ~CMD_ENABLED;
+            s->dma_set[c][*ctrl & CTRL_SET].cmd |= CMD_IF;
             *ctrl = (*ctrl ^ CTRL_SET) | CTRL_PAUSE | CTRL_FROZEN;
         }
     } else {
@@ -1158,7 +1377,8 @@ static void psc_reg_write32(MacPSCState *s, hwaddr addr, uint32_t val,
             break;
         case 8:
             if (mask & 0xffff0000) {
-                bits = (val >> 16) & (CMD_IE | CMD_ENABLED | CMD_DIR | CMD_IF);
+                bits = (val >> 16) & (CMD_IE | CMD_ENABLED | CMD_DIR | CMD_IF |
+                                      CMD_CIRCULAR);
                 if (val & 0x80000000) {
                     set->cmd |= bits;
                 } else {
@@ -1166,6 +1386,10 @@ static void psc_reg_write32(MacPSCState *s, hwaddr addr, uint32_t val,
                 }
             }
             break;
+        }
+        /* a new set 0 address: a circular channel starts with its first block */
+        if ((addr & 0x1c) == 0) {
+            s->circ_second[c] = false;
         }
         psc_update_dma_irq(s);
         psc_dma_kick(s, c);
@@ -1308,6 +1532,7 @@ static void psc_reset(DeviceState *dev)
     for (c = 0; c < MAC_PSC_DMA_CHANNELS; c++) {
         s->dma_ctrl[c] = 0;
         memset(s->dma_set[c], 0, sizeof(s->dma_set[c]));
+        s->circ_second[c] = false;
     }
     s->snd_com = 0;
     s->singer_ctl = SINGER_MUTE;

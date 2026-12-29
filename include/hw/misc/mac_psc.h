@@ -14,6 +14,7 @@
 #include "qemu/audio.h"
 #include "chardev/char-fe.h"
 #include "hw/net/mac_mace.h"
+#include "hw/char/escc.h"
 
 #define TYPE_MAC_PSC "mac-psc"
 OBJECT_DECLARE_SIMPLE_TYPE(MacPSCState, MAC_PSC)
@@ -58,6 +59,19 @@ struct MacPSCState {
     MemoryRegion regs_mmio;
     MemoryRegion *scsi_pdma;    /* the 53C96's pseudo-DMA data window */
     MacMACEState *mace;         /* the Ethernet controller */
+    ESCCState *scc;             /* the SCC, on DMA channels 4 to 6 */
+    /*
+     * A GeoPort adapter on the modem port: it clocks a circular stream out
+     * of channel 6 a byte per credit, and its samples run on the sound
+     * frames
+     */
+    bool (*scc_tx_credit)(void *opaque);
+    void (*frame_hook)(void *opaque, int64_t at_ns, int64_t period_ns);
+    void *geoport;
+    bool scc_pumping;
+    bool dsp_in_run;
+    int64_t frame_due_ns;       /* when the next sound frame is due */
+    bool circ_second[MAC_PSC_DMA_CHANNELS];
 
     /* the DSP3210: it sees the machine's RAM at 0 */
     uint8_t *dsp_ram;
@@ -70,6 +84,7 @@ struct MacPSCState {
     int64_t dsp_last_ns;
     int64_t dsp_start_ns;       /* last release from reset */
     uint8_t dsp_bio, dsp_bioc, dsp_tcon;
+    uint8_t dsp_pins_in;        /* driven from outside: BIO3 is a GeoPort */
     uint32_t dsp_timer_count, dsp_timer_reload;
     AddressSpace *dma_as;
     qemu_irq ipl;               /* the CPU's interrupt level, 0-6 */
@@ -120,6 +135,10 @@ struct MacPSCState {
 
 /* the 68040 RESET instruction: the DSP is held in reset again */
 void mac_psc_cpu_reset(MacPSCState *s);
+void mac_psc_scc_dma(void *opaque);
+int mac_psc_scc_rx_left(MacPSCState *s);
+bool mac_psc_scc_tx_streaming(MacPSCState *s);
+int mac_psc_scc_tx_left(MacPSCState *s);
 
 /* New Age floppy DMA (MacNewAgeDMAFunc): channel 3 */
 uint32_t mac_psc_fdc_dma(void *opaque, uint8_t *buf, uint32_t len,

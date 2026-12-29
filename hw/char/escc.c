@@ -115,6 +115,7 @@
 #define W_TXCTRL2 5
 #define TXCTRL2_TXCRC  0x01
 #define TXCTRL2_TXEN   0x08
+#define TXCTRL2_DTR    0x80
 #define TXCTRL2_BITMSK 0x60
 #define TXCTRL2_5BITS  0x00
 #define TXCTRL2_7BITS  0x20
@@ -653,6 +654,10 @@ static void escc_mem_write(void *opaque, hwaddr addr,
             }
             break;
         case W_RXCTRL:
+            if (s->peer && (val & RXCTRL_RXEN) &&
+                !(s->wregs[W_RXCTRL] & RXCTRL_RXEN)) {
+                s->peer->rx_on(s->peer_opaque);
+            }
             s->wregs[s->reg] = val;
             if (val & RXCTRL_HUNT) {
                 s->rregs[R_STATUS] |= STATUS_SYNC;
@@ -668,6 +673,11 @@ static void escc_mem_write(void *opaque, hwaddr addr,
             s->wregs[s->reg] = val;
             break;
         case W_INTR:
+            /* the receiver asks for DMA, with its interrupts off */
+            if (s->peer && (val & 0xe0) == 0xe0 && !(val & INTR_RXMODEMSK)) {
+                s->peer->rx_dma(s->peer_opaque);
+            }
+            /* fall through */
         case W_MISC2 ... W_EXTINT:
             s->wregs[s->reg] = val;
             escc_brg_update(s);
@@ -688,6 +698,9 @@ static void escc_mem_write(void *opaque, hwaddr addr,
             escc_update_parameters(s);
             break;
         case W_TXCTRL2:
+            if (s->peer) {
+                s->peer->dtr(s->peer_opaque, val & TXCTRL2_DTR);
+            }
             s->wregs[s->reg] = val;
             escc_update_parameters(s);
             break;
@@ -726,6 +739,7 @@ static void escc_mem_write(void *opaque, hwaddr addr,
         } else {
             s->reg = 0;
         }
+        escc_dma_notify(serial);
         break;
     case SERIAL_DATA:
         trace_escc_mem_writeb_data(CHN_C(s), val);
@@ -737,7 +751,9 @@ static void escc_mem_write(void *opaque, hwaddr addr,
         s->txint = 0;
         escc_update_irq(s);
         s->tx = val;
-        if (s->wregs[W_TXCTRL2] & TXCTRL2_TXEN) { /* tx enabled */
+        if (s->peer) {
+            s->peer->tx(s->peer_opaque, val);
+        } else if (s->wregs[W_TXCTRL2] & TXCTRL2_TXEN) { /* tx enabled */
             if (s->wregs[W_MISC2] & MISC2_LCL_LOOP) {
                 serial_receive_byte(s, s->tx);
             } else if (qemu_chr_fe_backend_connected(&s->chr)) {
@@ -791,6 +807,9 @@ static uint64_t escc_mem_read(void *opaque, hwaddr addr,
     s = &serial->chn[channel];
     switch (saddr) {
     case SERIAL_CTRL:
+        if (s->reg == R_STATUS && s->peer && s->peer->rr0_read) {
+            s->peer->rr0_read(s->peer_opaque);
+        }
         ret = s->reg == R_IVEC ? escc_read_ivec(s) : s->rregs[s->reg];
         trace_escc_mem_readb_ctrl(CHN_C(s), s->reg, ret);
         s->reg = 0;
@@ -798,7 +817,7 @@ static uint64_t escc_mem_read(void *opaque, hwaddr addr,
     case SERIAL_DATA:
         s->rregs[R_STATUS] &= ~STATUS_RXAV;
         clr_rxint(s);
-        if (s->type == escc_kbd || s->type == escc_mouse) {
+        if (s->type == escc_kbd || s->type == escc_mouse || s->peer) {
             ret = get_queue(s);
         } else {
             ret = s->rx;
@@ -855,6 +874,97 @@ static void serial_receive1(void *opaque, const uint8_t *buf, int size)
 {
     ESCCChannelState *s = opaque;
     serial_receive_byte(s, buf[0]);
+    escc_dma_notify(s->escc);
+}
+
+/* --- the channels' pins, for a peer and a DMA controller --- */
+
+static ESCCChannelState *escc_chn(ESCCState *s, ESCCChnID chn)
+{
+    return &s->chn[chn == escc_chn_a ? 1 : 0];
+}
+
+void escc_attach_peer(ESCCState *s, ESCCChnID chn, const ESCCPeer *peer,
+                      void *opaque)
+{
+    ESCCChannelState *cs = escc_chn(s, chn);
+
+    cs->peer = peer;
+    cs->peer_opaque = opaque;
+}
+
+/* bytes from the peer into the receiver's queue; returns how many fit */
+int escc_push_rx(ESCCState *s, ESCCChnID chn, const uint8_t *buf, int len)
+{
+    ESCCChannelState *cs = escc_chn(s, chn);
+    int i;
+
+    for (i = 0; i < len && cs->queue.count < ESCC_SERIO_QUEUE_SIZE; i++) {
+        put_queue(cs, buf[i]);
+    }
+    escc_dma_notify(s);
+    return i;
+}
+
+int escc_rx_held(ESCCState *s, ESCCChnID chn)
+{
+    return escc_chn(s, chn)->queue.count;
+}
+
+void escc_set_dma_notify(ESCCState *s, void (*fn)(void *), void *opaque)
+{
+    s->dma_notify = fn;
+    s->dma_opaque = opaque;
+}
+
+void escc_dma_notify(ESCCState *s)
+{
+    if (s->dma_notify) {
+        s->dma_notify(s->dma_opaque);
+    }
+}
+
+/*
+ * WR1: bit 7 enables /W//REQ, bit 6 makes it a DMA request, bit 5 puts it
+ * on the receiver (else the transmitter, which takes a byte at any time)
+ */
+ESCCWreq escc_wreq(ESCCState *s, ESCCChnID chn, bool *asks)
+{
+    ESCCChannelState *cs = escc_chn(s, chn);
+    uint8_t wr1 = cs->wregs[W_INTR];
+
+    if ((wr1 & 0xc0) != 0xc0) {
+        *asks = false;
+        return ESCC_WREQ_NONE;
+    }
+    if (wr1 & INTR_WTRQ_TXRX) {
+        *asks = cs->rregs[R_STATUS] & STATUS_RXAV;
+        return ESCC_WREQ_RX;
+    }
+    *asks = true;
+    return ESCC_WREQ_TX;
+}
+
+bool escc_tx_enabled(ESCCState *s, ESCCChnID chn)
+{
+    return escc_chn(s, chn)->wregs[W_TXCTRL2] & TXCTRL2_TXEN;
+}
+
+/* the data register of a channel, as the bus sees it */
+static hwaddr escc_data_addr(ESCCState *s, ESCCChnID chn)
+{
+    return ((hwaddr)(chn == escc_chn_a) << chn_shift(s)) |
+           ((hwaddr)SERIAL_DATA << reg_shift(s));
+}
+
+uint8_t escc_dma_read(ESCCState *s, ESCCChnID chn)
+{
+    return escc_mem_read(s, escc_data_addr(s, chn), 1);
+}
+
+void escc_dma_write(ESCCState *s, ESCCChnID chn, uint8_t val)
+{
+    escc_mem_write(s, escc_data_addr(s, chn), val, 1);
 }
 
 static void serial_event(void *opaque, QEMUChrEvent event)
@@ -1171,6 +1281,7 @@ static void escc_init1(Object *obj)
     for (i = 0; i < 2; i++) {
         sysbus_init_irq(dev, &s->chn[i].irq);
         s->chn[i].chn = 1 - i;
+        s->chn[i].escc = s;
     }
     s->chn[0].otherchn = &s->chn[1];
     s->chn[1].otherchn = &s->chn[0];

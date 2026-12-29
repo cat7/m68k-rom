@@ -52,6 +52,8 @@
 #include "hw/char/escc.h"
 #include "hw/misc/mac_via.h"
 #include "hw/misc/mac_psc.h"
+#include "hw/char/mac_geoport.h"
+#include "qapi/visitor.h"
 #include "hw/display/mac_civic.h"
 #include "hw/display/saa71xx.h"
 #include "hw/misc/mac_tvtuner.h"
@@ -126,6 +128,10 @@ struct Q840AVMachineState {
     uint32_t ymca_regs[0x800 / 4];
     uint8_t ymca_id;
     bool tv_tuner;              /* an Apple TV/FM Radio card */
+    bool geoport;               /* a GeoPort Telecom Adapter, modem port */
+    uint16_t geoport_listen;
+    char *geoport_book;
+    MacGeoPort *gp;
 };
 
 static void q840av_set_ipl(void *opaque, int n, int level)
@@ -450,7 +456,8 @@ static void q840av_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "pclk", MAC_SCC_PCLK);
     qdev_prop_set_uint32(dev, "it_shift", 1);
     qdev_prop_set_bit(dev, "bit_swap", true);
-    qdev_prop_set_chr(dev, "chrA", serial_hd(0));
+    /* a GeoPort adapter takes the modem port's place */
+    qdev_prop_set_chr(dev, "chrA", m->geoport ? NULL : serial_hd(0));
     qdev_prop_set_chr(dev, "chrB", serial_hd(1));
     qdev_prop_set_uint32(dev, "chnBtype", 0);
     qdev_prop_set_uint32(dev, "chnAtype", 0);
@@ -462,6 +469,13 @@ static void q840av_init(MachineState *machine)
                                                    MAC_PSC_IN_SCC_A));
     sysbus_connect_irq(sysbus, 1, qdev_get_gpio_in(DEVICE(&m->psc),
                                                    MAC_PSC_IN_SCC_B));
+    /* its request pins, on the PSC's DMA channels 4 to 6 */
+    m->psc.scc = &m->escc;
+    escc_set_dma_notify(&m->escc, mac_psc_scc_dma, &m->psc);
+    if (m->geoport) {
+        m->gp = mac_geoport_new(&m->escc, &m->psc, m->geoport_listen,
+                                m->geoport_book);
+    }
 
     /* SCSI: a 53C96, its data moved by the PSC's DMA */
     object_initialize_child(OBJECT(machine), "esp", &m->esp, TYPE_SYSBUS_ESP);
@@ -573,6 +587,63 @@ static void q840av_set_tv_tuner(Object *obj, bool value, Error **errp)
     Q840AV_MACHINE(obj)->tv_tuner = value;
 }
 
+static bool q840av_get_geoport(Object *obj, Error **errp)
+{
+    return Q840AV_MACHINE(obj)->geoport;
+}
+
+static void q840av_set_geoport(Object *obj, bool value, Error **errp)
+{
+    Q840AV_MACHINE(obj)->geoport = value;
+}
+
+static void q840av_get_geoport_listen(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    uint16_t value = Q840AV_MACHINE(obj)->geoport_listen;
+
+    visit_type_uint16(v, name, &value, errp);
+}
+
+static void q840av_set_geoport_listen(Object *obj, Visitor *v,
+                                      const char *name, void *opaque,
+                                      Error **errp)
+{
+    uint16_t value;
+
+    if (visit_type_uint16(v, name, &value, errp)) {
+        Q840AV_MACHINE(obj)->geoport_listen = value;
+    }
+}
+
+static char *q840av_get_geoport_book(Object *obj, Error **errp)
+{
+    return g_strdup(Q840AV_MACHINE(obj)->geoport_book);
+}
+
+static void q840av_set_geoport_book(Object *obj, const char *value,
+                                    Error **errp)
+{
+    Q840AVMachineState *m = Q840AV_MACHINE(obj);
+
+    g_free(m->geoport_book);
+    m->geoport_book = g_strdup(value);
+}
+
+static char *q840av_get_geoport_status(Object *obj, Error **errp)
+{
+    Q840AVMachineState *m = Q840AV_MACHINE(obj);
+    GString *buf = g_string_new(NULL);
+
+    if (m->gp) {
+        mac_geoport_info(m->gp, buf);
+    } else {
+        g_string_append(buf, "no GeoPort adapter\n");
+    }
+    return g_string_free(buf, false);
+}
+
 static void q840av_class_init(ObjectClass *oc, const void *data)
 {
     static const char * const valid_cpu_types[] = {
@@ -598,6 +669,26 @@ static void q840av_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "tv-tuner",
         "Add an Apple TV/FM Radio tuner card (US); its channels show "
         "what comes in at the video and sound inputs");
+    object_class_property_add_bool(oc, "geoport", q840av_get_geoport,
+                                   q840av_set_geoport);
+    object_class_property_set_description(oc, "geoport",
+        "Plug a GeoPort Telecom Adapter into the modem port, with a phone "
+        "line that calls other emulators' lines");
+    object_class_property_add(oc, "geoport-listen", "uint16",
+                              q840av_get_geoport_listen,
+                              q840av_set_geoport_listen, NULL, NULL);
+    object_class_property_set_description(oc, "geoport-listen",
+        "The UDP port the GeoPort line takes calls from other computers on "
+        "(from the phone book's addresses only)");
+    object_class_property_add_str(oc, "geoport-book", q840av_get_geoport_book,
+                                  q840av_set_geoport_book);
+    object_class_property_set_description(oc, "geoport-book",
+        "A phone book file for the GeoPort line: a number and a host:port "
+        "a line");
+    object_class_property_add_str(oc, "geoport-status",
+                                  q840av_get_geoport_status, NULL);
+    object_class_property_set_description(oc, "geoport-status",
+        "What the GeoPort line is doing (read only)");
 }
 
 static const TypeInfo q840av_machine_types[] = {
