@@ -69,6 +69,12 @@ struct MacPSCState {
     void (*frame_hook)(void *opaque, int64_t at_ns, int64_t period_ns);
     /* the stream up to a frame, once the DSP is there and before its pulse */
     void (*frame_sync)(void *opaque, int64_t at_ns);
+    /*
+     * whether the next frame may begin: a phone line whose far end fell
+     * behind holds the frames, and with them the DSP and the stream, till
+     * its samples come
+     */
+    bool (*frame_ready)(void *opaque);
     void *geoport;
     bool scc_pumping;
     bool dsp_in_run;

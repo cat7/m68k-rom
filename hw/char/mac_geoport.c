@@ -1195,6 +1195,8 @@ struct MacGeoPort {
     uint32_t tx_hold;           /* tx credit held back to place them */
     bool tx_aligned;
     uint64_t rx_lost;
+    int64_t holding_since;      /* a frame waits for the far end since */
+    uint64_t holds;             /* times a frame waited */
     uint64_t rx_bytes, tx_bytes;    /* of the stream, each way */
 };
 
@@ -1499,6 +1501,46 @@ static void geoport_pump(MacGeoPort *gp, int64_t now)
     }
 }
 
+/*
+ * Whether the Mac's next sound frame may begin. This end runs on the
+ * host's clock; a far end that cannot keep up with it, such as an emulator
+ * running slower than its machine, would leave the line without samples,
+ * and the modems would hear silence. So while a call is up, a frame waits
+ * for the far end's samples, and the DSP's modem runs at the far end's
+ * pace, as the far end waits for this one's. A far end silent for longer
+ * than HOLD_MAX_NS has stopped, and the frames go on without it.
+ */
+#define HOLD_MIN        120         /* samples: a frame's, and some over */
+#define HOLD_MAX_NS     (500 * SCALE_MS)
+
+static bool geoport_frame_ready(void *opaque)
+{
+    MacGeoPort *gp = opaque;
+    Line *l = gp->line;
+    int64_t now;
+
+    if (!gp->streaming || l->state != LINE_CONNECTED || !l->ex.primed ||
+        !l->ex.has_peer) {
+        gp->holding_since = 0;
+        return true;
+    }
+    if (l->ex.in_count < HOLD_MIN) {
+        line_poll(l);           /* what has come since the last sample */
+    }
+    if (l->ex.in_count >= HOLD_MIN) {
+        gp->holding_since = 0;
+        return true;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!gp->holding_since) {
+        gp->holding_since = now;
+        gp->holds++;
+    } else if (now - gp->holding_since > HOLD_MAX_NS) {
+        return true;
+    }
+    return false;
+}
+
 /* the stream up to a sound frame, before the DSP gets its pulse */
 static void geoport_frame_sync(void *opaque, int64_t at)
 {
@@ -1560,6 +1602,7 @@ MacGeoPort *mac_geoport_new(ESCCState *escc, MacPSCState *psc,
     psc->scc_tx_credit = geoport_tx_credit;
     psc->frame_hook = geoport_frame;
     psc->frame_sync = geoport_frame_sync;
+    psc->frame_ready = geoport_frame_ready;
     psc->dsp_pins_in |= GEOPORT_BIO;
     gp->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, geoport_tick, gp);
     timer_mod(gp->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TICK_NS);
@@ -1597,10 +1640,11 @@ void mac_geoport_info(MacGeoPort *gp, GString *buf)
                                gp->frame_period / 1000);
         g_string_append_printf(buf, "  call: %" PRIu64 " datagrams in, %"
                                PRIu64 " out, %" PRIu64 " lost; %d samples "
-                               "waiting, %" PRIu64 " missing\n",
+                               "waiting, %" PRIu64 " missing; frames "
+                               "waited for the far end %" PRIu64 " times\n",
                                l->ex.rx_datagrams, l->ex.tx_datagrams,
                                l->ex.lost, l->ex.in_count,
-                               l->ex.starved_total);
+                               l->ex.starved_total, gp->holds);
     }
     if (gp->listen_port) {
         g_string_append_printf(buf, "  takes calls on UDP port %u\n",

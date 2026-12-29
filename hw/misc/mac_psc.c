@@ -1112,6 +1112,9 @@ static void psc_record(MacPSCState *s, hwaddr base, uint32_t size)
     }
 }
 
+/* how long a held frame waits before it looks again */
+#define FRAME_HOLD_NS   (250 * SCALE_US)
+
 static void psc_frame(void *opaque)
 {
     MacPSCState *s = opaque;
@@ -1121,6 +1124,19 @@ static void psc_frame(void *opaque)
     int64_t at;
     int16_t l, r;
     bool mute;
+
+    if ((s->snd_com & SNDCOM_FRMIE) && s->frame_ready &&
+        !s->frame_ready(s->geoport)) {
+        /*
+         * The frame waits, and the sound clock with it: every later frame
+         * comes as much later, so the frames run at the phone line's pace
+         */
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        s->snd_epoch_ns += MAX(now - s->frame_due_ns, 0) + FRAME_HOLD_NS;
+        psc_arm_frame(s);
+        return;
+    }
 
     if (s->snd_com & SNDCOM_OUTEN) {
         /* the half that has just played: frame n - 1 plays half (n - 1) & 1 */
