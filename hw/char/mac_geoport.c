@@ -54,6 +54,8 @@
 #define TX_CREDIT_MAX   64          /* until the Mac's DMA streams */
 #define TX_CREDIT_LATE  STREAM_RATE /* a second of catching up */
 #define TICK_NS         (500 * SCALE_US)
+/* how far the stream may run ahead of the DSP */
+#define STREAM_LEAD_NS  (500 * SCALE_US)
 /*
  * The stream's first byte comes this long after the Mac's A5: the driver
  * sets up its DMA right after sending it, and a byte that came before
@@ -68,8 +70,21 @@
  * never takes a block the DSP is still writing.
  */
 #define FRAME_BYTES     320
-/* where in a frame the DMA blocks switch: 7 ms in, well after the DSP's reads */
-#define RX_SWITCH_AT    224
+/*
+ * Where in a frame the receive blocks switch: 9 ms in. The DSP reads the
+ * block done before the frame, mostly at once, but busy (training a modem)
+ * up to some 7.5 ms in; and the switch must still come before the next
+ * frame, though the adapter's tick may be half a millisecond late.
+ */
+#define RX_SWITCH_AT    288
+/*
+ * The transmit blocks switch just after a frame begins: the DSP writes the
+ * next block anywhere in the frame, as soon as the modem code gets to it,
+ * so the DMA sends the block of the frame before while the DSP fills the
+ * other. Its switches come this much after the receiver's, in the next
+ * frame.
+ */
+#define TX_SWITCH_AFTER (FRAME_BYTES - RX_SWITCH_AT)
 #define FRAME_PHASE     160
 
 #define LINE_RATE       8000
@@ -1344,8 +1359,9 @@ static void geoport_frame(void *opaque, int64_t now, int64_t period_ns)
     }
     /*
      * The driver starts its transmit DMA after, and the credit it finds
-     * takes it ahead at once: its switches go with the receiver's, nearer
-     * than half a frame so the blocks keep their turns.
+     * takes it ahead at once. Its switches come TX_SWITCH_AFTER the
+     * receiver's: it moves to them by the nearer way, less than half a
+     * frame, so the blocks keep their turns.
      */
     if (gp->streaming && gp->aligned && !gp->tx_aligned) {
         int rx_left = mac_psc_scc_rx_left(gp->psc);
@@ -1355,8 +1371,8 @@ static void geoport_frame(void *opaque, int64_t now, int64_t period_ns)
             int rx_until = rx_left - escc_rx_held(gp->escc, escc_chn_a) -
                            (int)gp->rx_pending;
             int tx_until = tx_left - (int)gp->tx_credit - (int)gp->tx_extra;
-            int d = (((tx_until - rx_until) % FRAME_BYTES) + FRAME_BYTES) %
-                    FRAME_BYTES;
+            int d = (((tx_until - rx_until - TX_SWITCH_AFTER) % FRAME_BYTES) +
+                     FRAME_BYTES) % FRAME_BYTES;
 
             if (d > FRAME_BYTES / 2) {
                 gp->tx_hold += (FRAME_BYTES - d) & ~3u;
@@ -1413,19 +1429,14 @@ static uint8_t geoport_rx_byte(MacGeoPort *gp)
     return b;
 }
 
-static void geoport_tick(void *opaque)
+/* the stream, both ways, up to @now */
+static void geoport_pump(MacGeoPort *gp, int64_t now)
 {
-    MacGeoPort *gp = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint8_t buf[4];
     uint64_t target;
     uint32_t due = 0, tx_due;
     int held, n, i;
 
-    if (gp->reply == REPLY_AT && now >= gp->reply_at) {
-        gp->reply = REPLY_NONE;
-        escc_push_rx(gp->escc, escc_chn_a, id_packet, sizeof(id_packet));
-    }
     if (gp->streaming && now >= gp->stream_from) {
         if (geoport_frame_due(gp, now, &target)) {
             if (!gp->made_due) {
@@ -1486,7 +1497,33 @@ static void geoport_tick(void *opaque)
         /* the Mac's bytes, as the credit lets them out */
         escc_dma_notify(gp->escc);
     }
-    timer_mod(gp->timer, now + TICK_NS);
+}
+
+/* the stream up to a sound frame, before the DSP gets its pulse */
+static void geoport_frame_sync(void *opaque, int64_t at)
+{
+    geoport_pump(opaque, at);
+}
+
+static void geoport_tick(void *opaque)
+{
+    MacGeoPort *gp = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (gp->reply == REPLY_AT && now >= gp->reply_at) {
+        gp->reply = REPLY_NONE;
+        escc_push_rx(gp->escc, escc_chn_a, id_packet, sizeof(id_packet));
+    }
+    /*
+     * The stream goes no further than the DSP is: when the machine runs
+     * late, the DSP catches up in steps, and a block switch the stream
+     * came to first would take a block the DSP has yet to write or read
+     */
+    if (gp->psc->dsp_running) {
+        now = MIN(now, gp->psc->dsp_last_ns + STREAM_LEAD_NS);
+    }
+    geoport_pump(gp, now);
+    timer_mod(gp->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TICK_NS);
 }
 
 static void geoport_reset(void *opaque)
@@ -1522,6 +1559,7 @@ MacGeoPort *mac_geoport_new(ESCCState *escc, MacPSCState *psc,
     psc->geoport = gp;
     psc->scc_tx_credit = geoport_tx_credit;
     psc->frame_hook = geoport_frame;
+    psc->frame_sync = geoport_frame_sync;
     psc->dsp_pins_in |= GEOPORT_BIO;
     gp->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, geoport_tick, gp);
     timer_mod(gp->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TICK_NS);

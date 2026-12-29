@@ -705,7 +705,8 @@ static void psc_dsp_run_to(MacPSCState *s, int64_t now)
      * never past a frame that is due but not given yet: the frame timer
      * may be late, and the DSP must get the frame's pulse at its time
      */
-    if ((s->snd_com & SNDCOM_FRMIE) && timer_pending(s->frame_timer) &&
+    if ((s->snd_com & SNDCOM_FRMIE) &&
+        (timer_pending(s->frame_timer) || s->in_frame) &&
         now > s->frame_due_ns) {
         now = s->frame_due_ns;
     }
@@ -831,6 +832,12 @@ static void psc_dsp_frame(MacPSCState *s, int64_t at)
     }
     if (!s->dsp_running || s->dsp_dead) {
         return;
+    }
+    if (s->frame_sync) {
+        /* the DSP stays at the frame till its pulse, whatever the DMA does */
+        s->in_frame = true;
+        s->frame_sync(s->geoport, at);
+        s->in_frame = false;
     }
     trace_mac_psc_dsp_frame(s->dsp->pending);
     if (s->dsp->pending & (1u << DSP3210_VEC_EXT1)) {

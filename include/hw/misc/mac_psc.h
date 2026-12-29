@@ -67,9 +67,12 @@ struct MacPSCState {
      */
     bool (*scc_tx_credit)(void *opaque);
     void (*frame_hook)(void *opaque, int64_t at_ns, int64_t period_ns);
+    /* the stream up to a frame, once the DSP is there and before its pulse */
+    void (*frame_sync)(void *opaque, int64_t at_ns);
     void *geoport;
     bool scc_pumping;
     bool dsp_in_run;
+    bool in_frame;              /* a frame is being given */
     int64_t frame_due_ns;       /* when the next sound frame is due */
     bool circ_second[MAC_PSC_DMA_CHANNELS];
 
